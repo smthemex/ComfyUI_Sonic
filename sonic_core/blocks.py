@@ -120,7 +120,7 @@ class ResnetBlock2D(nn.Module):
         if groups_out is None:
             groups_out = groups
 
-        self.norm1 = torch.nn.GroupNorm(num_groups=groups, num_channels=in_channels, eps=eps, affine=True)
+        self.norm1 = operations.GroupNorm(num_groups=groups, num_channels=in_channels, eps=eps, affine=True)
         self.conv1 = operations.Conv2d(in_channels, out_channels, kernel_size=3, stride=1, padding=1)
 
         if temb_channels is not None:
@@ -131,7 +131,7 @@ class ResnetBlock2D(nn.Module):
         else:
             self.time_emb_proj = None
 
-        self.norm2 = torch.nn.GroupNorm(num_groups=groups_out, num_channels=out_channels, eps=eps, affine=True)
+        self.norm2 = operations.GroupNorm(num_groups=groups_out, num_channels=out_channels, eps=eps, affine=True)
         self.dropout = torch.nn.Dropout(0.0)
         self.conv2 = operations.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1)
 
@@ -177,7 +177,7 @@ class TemporalResnetBlock(nn.Module):
         kernel_size = (3, 1, 1)
         padding = [k // 2 for k in kernel_size]
 
-        self.norm1 = torch.nn.GroupNorm(num_groups=32, num_channels=in_channels, eps=eps, affine=True)
+        self.norm1 = operations.GroupNorm(num_groups=32, num_channels=in_channels, eps=eps, affine=True)
         self.conv1 = operations.Conv3d(in_channels, out_channels, kernel_size=kernel_size, stride=1, padding=padding)
 
         if temb_channels is not None:
@@ -185,7 +185,7 @@ class TemporalResnetBlock(nn.Module):
         else:
             self.time_emb_proj = None
 
-        self.norm2 = torch.nn.GroupNorm(num_groups=32, num_channels=out_channels, eps=eps, affine=True)
+        self.norm2 = operations.GroupNorm(num_groups=32, num_channels=out_channels, eps=eps, affine=True)
 
         self.dropout = torch.nn.Dropout(0.0)
         self.conv2 = operations.Conv3d(out_channels, out_channels, kernel_size=kernel_size, stride=1, padding=padding)
@@ -300,10 +300,13 @@ class _AlphaBlender(nn.Module):
         if image_only_indicator is None:
             raise ValueError("image_only_indicator required")
         ndims = 5
+        # mix_factor is a plain nn.Parameter: vbar only streams comfy.ops modules,
+        # so park it to the activation device explicitly on every call.
+        mix_factor = self.mix_factor.to(device=image_only_indicator.device)
         alpha = torch.where(
             image_only_indicator.bool(),
             torch.ones(1, 1, device=image_only_indicator.device),
-            torch.sigmoid(self.mix_factor)[..., None],
+            torch.sigmoid(mix_factor)[..., None],
         )
         alpha = alpha[:, None, :, None, None].to(x_spatial.dtype)
         if self.switch_spatial_to_temporal_mix:
