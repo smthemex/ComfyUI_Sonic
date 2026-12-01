@@ -59,24 +59,47 @@ def sonic_sample(
     device = model_patcher.load_device
 
     # --- ComfyUI memory management integration ---------------------------------
-    # The PreData node loaded the VAE + CLIP_VISION onto the GPU. If we just call
-    # load_models_gpu([unet]) with default args, ComfyUI may leave the UNet *staged*
-    # (partial) loaded on NORMAL_VRAM when VRAM is tight -> every forward pass
-    # re-streams weights host->device -> slow.
+    # Sonic runs its OWN sliding-window loop, so it bypasses the native KSampler's
+    # VRAM accounting. On Windows/12GB that had two consequences:
     #
-    # Passing force_full_load=True skips the lowvram partial-load branch so the whole
-    # ~3.5GB UNet is resident on the GPU. load_models_gpu() itself calls free_memory(),
-    # which evicts every other model (VAE/CLIP) not in keep_loaded to make room -- the
-    # unet patcher is kept (and stays resident across runs, like the original wrapper's
-    # global pipe), so repeated runs don't pay a reload cost.
-    comfy.model_management.load_models_gpu([model_patcher], force_full_load=True)
-
+    #  1) The old code passed force_full_load=True, pinning the whole ~3GB UNet
+    #     resident. With 3 CFG branches batched into one forward (batch = 3*fpb =
+    #     75 at the official window size), the activation peak alone needs 6-12GB.
+    #     Resident weights + that peak exceed 12GB -> Windows spills to WDDM
+    #     shared memory -> ~20x slowdown, which looks like "offload is broken".
+    #
+    #  2) free_memory() only evicts models registered in current_loaded_models;
+    #     it does not know how much activation room this custom loop needs, so it
+    #     cannot decide to partially offload the UNet on its own.
+    #
+    # Fix (both parts matter):
+    #  - Split the 3 CFG branches into three separate batch=fpb forwards further
+    #    down. Temporal attention is per-branch anyway (image_only_indicator is
+    #    zero for all three), so this is numerically identical while cutting the
+    #    activation peak 3x.
+    #  - Tell comfy how much activation memory one branch needs via memory_required,
+    #    and let comfy's native partial-load + pinned/vbar stream path do its job
+    #    instead of forcing everything resident.
     if frames_per_batch is None:
         # Official SonicPipeline is called with frames_per_batch=config.n_sample_frames (25),
         # NOT int(fps).  Using a small window splits the clip, and the last window wraps around
         # (`idx % num_frames`), mixing the final frames with frame 0..k in one temporal
         # attention pass -- that is what produces warped first/last frames.
         frames_per_batch = 25
+
+    # Mirror the native sampler_helpers.prepare_sampling(): memory_required =
+    # model.memory_required() on the batch a single forward actually sees. The
+    # native path uses batch*2 for cond+uncond; here the 3 CFG branches are run as
+    # separate forwards (see below), so each apply_model sees exactly
+    # `frames_per_batch` frames. Reporting that lets comfy reserve activation room
+    # and pick the right point on the full-load <-> pinned/vbar-stream spectrum:
+    # with VRAM to spare it keeps the UNet resident (fast); if VRAM is tight it
+    # offloads instead of letting Windows spill the activation peak to WDDM RAM.
+    latent_h, latent_w = ref_latent.shape[-2:]
+    input_shape = [frames_per_batch, 4, latent_h, latent_w]
+    activation_required = base.memory_required(input_shape)
+    comfy.model_management.load_models_gpu([model_patcher], memory_required=activation_required)
+
     dtype = base.get_dtype_inference()
 
     # c_concat (reference conditioning) = RAW comfy-VAE latent, NOT scaled by 0.18215.
@@ -152,19 +175,32 @@ def sonic_sample(
                 [[float(fps), float(mb[0]), float(mb[1])]], dtype=torch.float32
             ).to(device).repeat(3, 1)                                    # [3,3]
 
-            x_in = torch.cat([lat] * 3, dim=0).flatten(0, 1).to(dtype)   # [3*fpb,4,h,w]
-            conds = dict(
-                c_concat=c_concat.flatten(0, 1),
-                added_time_ids=added_time_ids,
-                sonic_clip=batch_clip,
-                sonic_audio=batch_audio,
-                sonic_mask=face_mask,
-            )
+            # ---- 3-way CFG as THREE SEPARATE forwards --------------------------
+            # Was: cat([lat]*3) -> one apply_model with batch=3*fpb (75 at fpb=25).
+            # That single forward's activation peak (75 frames x 64x64 x 1280ch in
+            # the UNet mid-block, plus fp32 attention) is what pushed a 12GB card
+            # into WDDM shared memory. Splitting does NOT change the math: each CFG
+            # branch is independent in temporal attention (image_only_indicator is
+            # all-zero) and in spatial attention (per-batch), so three forwards of
+            # batch=fpb are numerically identical to one forward of batch=3*fpb.
+            # Each forward now fits in VRAM, so comfy's partial-load + pinned/vbar
+            # weight streaming stays on the fast path and never spills to host RAM.
+            denoised_rows = []
+            for b in range(3):
+                x_b = lat.flatten(0, 1).to(dtype)                          # [fpb,4,h,w]
+                conds_b = dict(
+                    c_concat=c_concat[b],                                    # [fpb,4,h,w] RAW (already 4D)
+                    added_time_ids=added_time_ids[b:b + 1],                 # [1,3]
+                    sonic_clip=batch_clip[b:b + 1],                         # [1,fpb,1,1024]
+                    sonic_audio=batch_audio[b:b + 1],                       # [1,fpb,32,1024]
+                    sonic_mask=face_mask,
+                )
+                d_b = base.apply_model(x_b, sigma, transformer_options={}, **conds_b)
+                # Free this branch's activations before building the next one.
+                denoised_rows.append(d_b.view(frames_per_batch, 4, latent_h, latent_w).float())
+                del x_b, conds_b, d_b
 
-            denoised = base.apply_model(x_in, sigma, transformer_options={}, **conds)
-            denoised = denoised.view(3, frames_per_batch, 4, latent_h, latent_w).float()
-
-            d_uncond, d_drop_audio, d_cond = denoised[0], denoised[1], denoised[2]
+            d_uncond, d_drop_audio, d_cond = denoised_rows[0], denoised_rows[1], denoised_rows[2]
             s1 = guidance_scale1[i]
             s2 = guidance_scale2[i]
             denoised_comb = d_uncond + s1 * (d_drop_audio - d_uncond) + s2 * (d_cond - d_drop_audio)
