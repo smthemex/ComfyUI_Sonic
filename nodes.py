@@ -40,7 +40,10 @@ def _device():
 def _get_whisper_and_adapters():
     key = "audio_front"
     if key in _cache:
-        return _cache[key]
+        # May have been offloaded to CPU by offload_private_models(); re-park on
+        # the active device. These models are only used in PreData.
+        models = _cache[key]
+        return tuple(m.to(_device()) for m in models)
     dev = _device()
     whisper = WhisperEncoder().to(dev).eval()
     whisper.load_hf_safetensors(os.path.join(_models_dir, "whisper-tiny", "model.safetensors"))
@@ -63,21 +66,57 @@ def _get_whisper_and_adapters():
 def _get_face_detector():
     key = "face_det"
     if key in _cache:
-        return _cache[key]
+        det = _cache[key]
+        # AlignImage.facedet.model is the torch.jit module; facedet.test_device is
+        # also used to park inputs, so keep both in sync after an offload.
+        det.facedet.model.to(_device())
+        det.facedet.test_device = _device()
+        return det
     det = AlignImage(_device(), det_path=os.path.join(_models_dir, "yoloface_v5m.pt"))
     _cache[key] = det
-    return _cache[key]
+    return det
 
 
 def _get_rife():
     key = "rife"
     if key in _cache:
-        return _cache[key]
+        rife = _cache[key]
+        rife.flownet.to(_device())
+        return rife
     rife = RIFEModel(device=_device())
     # RIFEModel.load_model() appends "flownet.pkl" internally -> pass the DIRECTORY.
     rife.load_model(os.path.join(_models_dir, "RIFE"))
     _cache[key] = rife
     return _cache[key]
+
+
+def offload_private_models():
+    """Park plugin-private frontend models (whisper / audio adapters / face det /
+    RIFE) on CPU before the UNet sampling loop.
+
+    These are plain torch modules created with .to(dev) and kept in _cache. They
+    are NOT registered in comfy's current_loaded_models, so comfy's free_memory()
+    cannot evict them -- during sampling they sit idle on the GPU eating hundreds
+    of MB that the UNet activation peak needs. The getters re-park them on the
+    active device on their next use (PreData / RIFE), so this is safe to call
+    unconditionally at sampler entry.
+    """
+    dev_type = _device().type
+    if dev_type == "cpu":
+        return
+    cpu = torch.device("cpu")
+    front = _cache.get("audio_front")
+    if front is not None:
+        for m in front:
+            m.to(cpu)
+    det = _cache.get("face_det")
+    if det is not None:
+        det.facedet.model.to(cpu)
+    rife = _cache.get("rife")
+    if rife is not None:
+        rife.flownet.to(cpu)
+    if dev_type == "cuda":
+        torch.cuda.empty_cache()
 
 
 def encode_audio_features(waveform, sample_rate, duration):
@@ -302,6 +341,11 @@ class SONICNativeSampler:
         num_frames = sonic_data["num_frames"]
         new_h, new_w = sonic_data["ref_size"]
         dev = _device()
+
+        # Free idle frontend models (whisper/audio/yolo/RIFE) from the GPU before
+        # the UNet loop. They were needed by PreData and will be needed again by
+        # RIFE, but not during sampling; comfy cannot evict them itself.
+        offload_private_models()
 
         # Official/wrapper noise RNG: global torch.manual_seed(seed) + randn ON CUDA in fp16
         # (diffusers randn_tensor(generator=None)). comfy prepare_noise uses a CPU generator
