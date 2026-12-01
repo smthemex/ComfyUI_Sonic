@@ -272,10 +272,12 @@ class AlphaBlender(nn.Module):
         elif self.merge_strategy == "learned":
             alpha = torch.sigmoid(self.mix_factor)
         elif self.merge_strategy == "learned_with_images":
+            # plain nn.Parameter -> vbar does not move it; park it explicitly.
+            mix_factor = self.mix_factor.to(device=image_only_indicator.device)
             alpha = torch.where(
                 image_only_indicator.bool(),
                 torch.ones(1, 1, device=image_only_indicator.device),
-                torch.sigmoid(self.mix_factor)[..., None],
+                torch.sigmoid(mix_factor)[..., None],
             )
             if ndims == 5:
                 alpha = alpha[:, None, :, None, None]
@@ -312,7 +314,7 @@ class TransformerSpatioTemporalModel(nn.Module):
         self.inner_dim = inner_dim
 
         self.in_channels = in_channels
-        self.norm = nn.GroupNorm(num_groups=32, num_channels=in_channels, eps=1e-6)
+        self.norm = operations.GroupNorm(num_groups=32, num_channels=in_channels, eps=1e-6)
         self.proj_in = operations.Linear(in_channels, inner_dim)
 
         self.transformer_blocks = nn.ModuleList(
